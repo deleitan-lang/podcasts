@@ -1,0 +1,27 @@
+# Publishes the site (web/ + data/) to GitHub Pages and refreshes the catalog from the RSS feeds every day.
+# No audio is stored: the app plays/downloads straight from the publishers' servers.
+name: deploy
+on:
+  push: { branches: [main] }
+  schedule: [{ cron: "17 3 * * *" }]
+  workflow_dispatch:
+permissions: { contents: read, pages: write, id-token: write }
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install yt-dlp
+      - run: python3 tools/build_catalog.py     # YouTube may be blocked on GitHub runners: it then reuses data/series_map.json
+      - run: mkdir _site && cp -r web/* _site/ && cp -r data _site/data && rm -rf _site/data/index/_ep
+      - uses: actions/upload-pages-artifact@v3
+        with: { path: _site }
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: { name: github-pages, url: "${{ steps.d.outputs.page_url }}" }
+    steps:
+      - id: d
+        uses: actions/deploy-pages@v4
