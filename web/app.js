@@ -59,9 +59,15 @@ const audioUrl = e => e.audio || `audio/${encodeURIComponent(e.id)}`;   // direc
 async function loadCatalog() {
   try { const r = await fetch('data/catalog.json'); catalog = await r.json(); ls.set('cat', 0); }
   catch { catalog = { shows: [] }; }
+  const d = catalog.shows.find(s => s.id === 'dalyot');
+  if (d) {
+    try { const r = await fetch('data/dalyot-clips.json'); if (r.ok) d.clips = await r.json(); }
+    catch { /* full programs still available */ }
+  }
   for (const s of catalog.shows) {
     const add = (e, ser) => { byId.set(e.id, e); showOf.set(e.id, s); if (ser && (!seriesOf.has(e.id) || seriesOf.get(e.id).id === '_new')) seriesOf.set(e.id, ser); e.cover ??= (s.kind === 'series' && e.yt) ? `https://i.ytimg.com/vi/${e.yt}/mqdefault.jpg` : s.cover; };
     if (s.kind === 'series') s.series.forEach(se => se.episodes.forEach(e => add(e, se))); else s.episodes.forEach(e => add(e));
+    s.clips?.forEach(e => add(e));
   }
 }
 const epsOf = s => s.kind === 'series' ? s.series.flatMap(x => x.episodes) : s.episodes;
@@ -151,6 +157,7 @@ async function downloads() {
 }
 
 /* ===== search ===== */
+const PUBLISHED_TRANSCRIPTS = { ab_aa2e0132ad3d: 'https://mikyab.net/שיעורים/תמלולי-שיעורים/ענייני-שליחות/שיעור-6-הרב-מיכאל-אברהם-youtube/' };
 const idx = {}; // showId -> loaded index
 async function loadIndex(sid) {
   if (idx[sid] !== undefined) return idx[sid];
@@ -164,7 +171,7 @@ const stem = w => w.replace(PRE, '');
 function search() {
   view.innerHTML = `<div class="search"><input id="q" type="search" placeholder="חיפוש הסכתים, נושאים ודברים שנאמרו" autocomplete="off" enterkeyhint="search" value="${esc(sessionStorage.getItem('q') || '')}"></div><div id="res"></div>`;
   const q = $('#q'); let tm; q.oninput = () => { clearTimeout(tm); tm = setTimeout(() => run(q.value), 200); }; run(q.value); q.focus();
-  $('#res').addEventListener('click', ev => { const h = ev.target.closest('[data-jump]'); if (h) { const [id, t] = h.dataset.jump.split('@'); playList([byId.get(id)], id, +t); } const p = ev.target.closest('[data-play]'); if (p) playList(searchList, p.dataset.play); const d = ev.target.closest('[data-dl]'); if (d) download(d.dataset.dl); });
+  $('#res').addEventListener('click', ev => { const h = ev.target.closest('[data-jump]'); if (h) { const [id, t] = h.dataset.jump.split('@'); playList([byId.get(id)], id, +t); } const tr = ev.target.closest('[data-tr]'); const p = ev.target.closest('[data-play]'); if (tr) { playList(searchList, tr.dataset.tr); wantTr = true; openPlayer(); } else if (p) playList(searchList, p.dataset.play); const d = ev.target.closest('[data-dl]'); if (d) download(d.dataset.dl); });
 }
 let searchList = [];
 async function run(text) {
@@ -172,18 +179,24 @@ async function run(text) {
   const qstem = qs.map(stem);
   // titles / series
   const matchT = t => { const w = toks(t).map(stem); return qstem.every(q => w.some(x => x.startsWith(q) || x.includes(q))); };
-  const eps = [...byId.values()].filter(e => matchT(e.title + ' ' + (seriesOf.get(e.id)?.title || '') + ' ' + (e.date || ''))).slice(0, 40); searchList = eps;
+  const eps = [...byId.values()].filter(e => e.summary === undefined && matchT([e.title, seriesOf.get(e.id)?.title, showOf.get(e.id)?.title, e.date].join(' '))).slice(0, 40);
+  const clips = catalog.shows.flatMap(s => s.clips || []).filter(e => matchT([e.title, e.summary, e.date, showOf.get(e.id)?.title].join(' '))).slice(0, 30);
+  searchList = [...eps, ...clips];
   let html = '';
   const sers = catalog.shows.filter(s => s.kind === 'series').flatMap(s => s.series.filter(se => matchT(se.title)).map(se => ({ s, se })));
   if (sers.length) html += `<h2>סדרות</h2>` + sers.slice(0, 8).map(({ s, se }) => `<a class="row" href="#/series/${encodeURIComponent(s.id)}/${encodeURIComponent(se.id)}"><img class="thumb" src="${esc(se.episodes[0].cover)}" alt=""><div class="meta"><b>${esc(se.title)}</b><span class="muted small">${esc(s.title)} · ${se.episodes.length} שיעורים</span></div></a>`).join('');
   if (eps.length) html += `<h2>פרקים</h2>` + eps.map(e => rowHtml(e, { thumb: 1, showName: 1 })).join('');
+  if (clips.length) html += '<h2>קטעים של מיכל דליות מ־103FM</h2><div class="muted small">התאמה לכותרת או לתיאור של התחנה, לא לתמלול.</div>' + clips.map(e =>
+    `<article style="margin-bottom:12px">${rowHtml(e, { showName: 1 })}<div class="small muted">${hl(e.summary, qs)}${e.link ? ` · <a href="${esc(e.link)}" target="_blank" rel="noopener">באתר 103FM</a>` : ''}</div></article>`).join('');
+  res.innerHTML = html;
   // transcript hits
   const hits = [];
   for (const s of catalog.shows) { const ix = await loadIndex(s.id); if (!ix) continue;
     for (const [ei, t, x, ...rest] of ix.segs) { const w = toks(x).map(stem); let sc = 0; for (const q of qstem) { if (w.some(y => y.startsWith(q))) sc++; else { sc = -1; break; } } if (sc > 0) hits.push({ e: byId.get(ix.eps[ei]), t, x }); if (hits.length > 400) break; } }
+  if (!res.isConnected || $('#q')?.value !== text) return;
   const shown = hits.filter(h => h.e).slice(0, 60);
   if (shown.length) html += `<h2>נאמר בהקלטות</h2>` + shown.map(h => `<button class="hit" style="text-align:start;width:100%" data-jump="${esc(h.e.id)}@${h.t}"><div>${hl(h.x, qs)}</div><div class="small muted"><span class="ts">${fmt(h.t)}</span> · ${esc(h.e.title)}${pos[h.e.id]?.done ? ' · ✓ הושמע' : ''}</div></button>`).join('');
-  else if (!Object.values(idx).some(Boolean)) html += `<div class="empty small">אינדקס התוכן (מה שנאמר בהקלטות) עדיין לא נוצר. ראו README – "בניית אינדקס".</div>`;
+  else if (!Object.values(idx).some(Boolean)) html += `<div class="empty small">עדיין אין חיפוש בטקסט המלא של ההקלטות.</div>`;
   res.innerHTML = html || '<div class="empty">לא נמצאו תוצאות</div>';
 }
 const hl = (x, qs) => { let o = esc(x); const words = x.split(/(\s+)/); return words.map(w => qs.some(q => norm(w).replace(/[^\p{L}\p{N}]/gu, '').includes(q) || stem(norm(w)).startsWith(stem(q))) ? `<mark>${esc(w)}</mark>` : esc(w)).join(''); };
@@ -268,8 +281,11 @@ let wantTr = false, trSegs = [], trActive = -1, trFor = null;
 async function drawTr(e) {
   const pn = $('#tpanel'); pn.innerHTML = '<div class="muted small" style="padding:16px">טוען תמלול…</div>';
   const ix = await loadIndex(showOf.get(e.id).id); const i = ix ? ix.eps.indexOf(e.id) : -1;
+  if (!pn.isConnected || cur?.id !== e.id) return;
   trSegs = i < 0 ? [] : ix.segs.filter(x => x[0] === i).map(x => [x[1], x[2]]).sort((a, b) => a[0] - b[0]); trFor = e.id; trActive = -1;
-  pn.innerHTML = trSegs.length ? trSegs.map((x, k) => `<p data-ts="${x[0]}" data-k="${k}">${esc(x[1])}</p>`).join('') : '<div class="muted" style="padding:16px">אין עדיין תמלול לפרק הזה.<br><span class="small">התמלול נוצר בכלי האינדקס (ראו README) ואז מופיע כאן.</span></div>';
+  pn.innerHTML = trSegs.length ? trSegs.map((x, k) => `<p data-ts="${x[0]}" data-k="${k}">${esc(x[1])}</p>`).join('') : PUBLISHED_TRANSCRIPTS[e.id]
+    ? `<div class="muted" style="padding:16px"><a href="${esc(PUBLISHED_TRANSCRIPTS[e.id])}" target="_blank" rel="noopener">קריאת התמלול באתר הרב מיכאל אברהם</a><br><span class="small">התמלול לא מסונכרן לנגן.</span></div>`
+    : '<div class="muted" style="padding:16px">אין עדיין תמלול לפרק הזה.</div>';
   pn.onclick = ev => { const q = ev.target.closest('[data-ts]'); if (q) { audio.currentTime = +q.dataset.ts; audio.play(); } };
   syncTr(true);
 }

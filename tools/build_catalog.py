@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Builds data/catalog.json: shows -> series -> episodes. Run: python3 tools/build_catalog.py"""
 import hashlib, json, re, subprocess, sys, html, email.utils, datetime, urllib.request, os
+import xml.etree.ElementTree as ET
+from urllib.parse import urlsplit
 from concurrent.futures import ThreadPoolExecutor
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "data", "catalog.json")
+CLIPS_OUT = os.path.join(ROOT, "data", "dalyot-clips.json")
 
 def ytdlp(url):
     r = subprocess.run(["yt-dlp", "--flat-playlist", "-J", url], capture_output=True, text=True)
@@ -73,8 +76,29 @@ def build_abraham():
     return {"id": "abraham", "title": "הרב מיכאל אברהם", "subtitle": "שיעורים", "kind": "series",
             "cover": img.group(1) if img else "", "source": "podcast", "series": series}
 
+DALYOT_RSS = "https://103fm.maariv.co.il/rss/mediarss.aspx?programId=59"
+
+def dalyot_clips(xml, full_audio):
+    """Official individually playable clips, not timestamps in the full program."""
+    clips = {}
+    for item in ET.fromstring(xml).findall("./channel/item"):
+        enclosure = item.find("enclosure")
+        audio = enclosure.get("url", "") if enclosure is not None else ""
+        title = (item.findtext("title") or "").strip()
+        source = (item.findtext("link") or "").strip()
+        media = urlsplit(audio)
+        if (media.scheme != "https" or media.hostname != "103files.streamgates.net"
+                or audio in full_audio or title.startswith("התוכנית המלאה") or not title):
+            continue
+        date = email.utils.parsedate_to_datetime(item.findtext("pubDate")).date().isoformat()
+        key = "103clip_" + hashlib.sha256(audio.encode()).hexdigest()[:16]
+        desc = " ".join(html.unescape(re.sub(r"<[^>]+>", " ", item.findtext("description") or "")).split())
+        clips[key] = {"id": key, "title": title, "date": date, "audio": audio, "summary": desc[:360],
+                      "link": source if urlsplit(source).scheme == "https" and urlsplit(source).hostname == "103fm.maariv.co.il" else ""}
+    return sorted(clips.values(), key=lambda c: c["date"], reverse=True)
+
 def build_dalyot():
-    xml = urllib.request.urlopen(urllib.request.Request("https://103fm.maariv.co.il/rss/mediarss.aspx?programId=59&fullMedia=1", headers={"User-Agent": "Mozilla/5.0"}), timeout=60).read().decode("utf-8-sig")
+    xml = urllib.request.urlopen(urllib.request.Request(DALYOT_RSS + "&fullMedia=1", headers={"User-Agent": "Mozilla/5.0"}), timeout=60).read().decode("utf-8-sig")
     eps = []
     for it in re.findall(r"<item>.*?</item>", xml, re.S):
         g = lambda t: (re.search(r"<%s[^>]*>(.*?)</%s>" % (t, t), it, re.S) or [None, ""])[1]
@@ -91,10 +115,34 @@ def build_dalyot():
             "cover": "https://103fm.maariv.co.il/download/programs/imgNew_59.jpg", "source": "103fm", "episodes": eps}
 
 if __name__ == "__main__":
+    try:
+        with open(OUT, encoding="utf-8") as f:
+            previous = {s["id"]: s for s in json.load(f)["shows"]}
+    except (OSError, ValueError, KeyError):
+        previous = {}
     shows = []
-    for fn in (build_abraham, build_dalyot):
-        try: shows.append(fn())
-        except Exception as ex: print("FAILED", fn.__name__, ex, file=sys.stderr)
+    for sid, fn in (("abraham", build_abraham), ("dalyot", build_dalyot)):
+        try:
+            show = fn()
+            if not (show.get("series") or show.get("episodes")):
+                raise ValueError("empty catalog")
+        except Exception as ex:
+            print("Keeping previous catalog for", sid, ex, file=sys.stderr)
+            show = previous.get(sid)
+            if not show:
+                raise
+        if sid == "dalyot":
+            try:
+                xml = urllib.request.urlopen(urllib.request.Request(DALYOT_RSS, headers={"User-Agent": "Mozilla/5.0"}), timeout=25).read()
+                clips = dalyot_clips(xml, {e["audio"] for e in show["episodes"]})
+                if not clips:
+                    raise ValueError("empty clips catalog")
+                with open(CLIPS_OUT + ".tmp", "w", encoding="utf-8") as f:
+                    json.dump(clips, f, ensure_ascii=False, separators=(",", ":"))
+                os.replace(CLIPS_OUT + ".tmp", CLIPS_OUT)
+            except Exception as ex:
+                print("Keeping previous 103FM clips:", ex, file=sys.stderr)
+        shows.append(show)
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     json.dump({"generated": datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None).isoformat() + "Z", "shows": shows}, open(OUT, "w", encoding="utf-8"), ensure_ascii=False)
     for s in shows:
