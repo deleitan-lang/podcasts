@@ -105,13 +105,14 @@ if __name__ == "__main__":
     ap.add_argument("--device", default="auto"); ap.add_argument("--compute", default="default"); args = ap.parse_args()
     os.makedirs(EP, exist_ok=True); cat = catalog()
     for show in (args.show or list(cat)):
-        eps = cat[show]; done = 0
+        eps = cat[show]; attempted = 0
         if not args.merge_only:
             for k, e in enumerate(eps):
-                if args.limit and done >= args.limit: break
+                if os.path.isfile(os.path.join(EP, e["id"] + ".json")): continue
+                if args.limit and attempted >= args.limit: break
+                attempted += 1
                 print(f"[{show} {k+1}/{len(eps)}] {e['title']}", flush=True)
-                try: done += process(e, args)
+                try: process(e, args)
                 except KeyboardInterrupt: break
                 except Exception as ex: print("  failed:", ex)
-                if done: merge(show, eps)   # keep the published index fresh after every episode
         merge(show, eps)
