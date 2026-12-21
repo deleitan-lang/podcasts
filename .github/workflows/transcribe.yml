@@ -1,0 +1,37 @@
+# Transcribes episodes in the cloud (free for public repos), a few hours per night, newest first.
+# Results (data/index/*) are committed back, then the site is redeployed. Finished episodes are cached, so each run continues where the last stopped.
+name: transcribe
+on:
+  schedule: [{ cron: "0 21 * * *" }]     # ~midnight Israel time
+  workflow_dispatch:
+permissions: { contents: write, actions: write }
+jobs:
+  transcribe:
+    strategy:
+      fail-fast: false
+      matrix: { show: [dalyot, abraham] }
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    concurrency: { group: "transcribe-${{ matrix.show }}", cancel-in-progress: false }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - uses: actions/cache@v4
+        with: { path: ~/.cache/huggingface, key: hf-ivrit-whisper-turbo }
+      - run: pip install faster-whisper "av==15.0.0"
+      - name: Transcribe (stops itself after 5h40m)
+        run: timeout 340m python3 tools/build_index.py --show ${{ matrix.show }} --no-captions --limit 200 || true
+      - name: Commit results
+        run: |
+          git config user.name "transcribe-bot"; git config user.email "bot@users.noreply.github.com"
+          git add data/index
+          git diff --cached --quiet && exit 0
+          git commit -m "Transcripts: ${{ matrix.show }}"
+          for i in 1 2 3 4 5; do git pull --rebase -q origin main && git push -q origin HEAD:main && break || sleep $((RANDOM % 20 + 5)); done
+  deploy:
+    needs: transcribe
+    runs-on: ubuntu-latest
+    steps:
+      - run: gh workflow run deploy.yml --repo "$GITHUB_REPOSITORY" --ref main
+        env: { GH_TOKEN: "${{ github.token }}" }

@@ -1,2 +1,2 @@
 __pycache__/
-data/index/_ep/
+data/index/_ep/*.part.json

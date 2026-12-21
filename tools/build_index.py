@@ -49,7 +49,7 @@ def yt_captions(vid, tmp):
     return lines, chapters
 
 _model = None
-def whisper(url_or_vid, args, tmp, is_yt):
+def whisper(url_or_vid, args, tmp, is_yt, key="x"):
     global _model
     from faster_whisper import WhisperModel
     if _model is None: _model = WhisperModel(args.model, device=args.device, compute_type=("int8" if args.compute == "default" and args.device in ("auto", "cpu") else args.compute))
@@ -58,8 +58,15 @@ def whisper(url_or_vid, args, tmp, is_yt):
     else:
         with urllib.request.urlopen(urllib.request.Request(url_or_vid, headers={"User-Agent": "Mozilla/5.0"}), timeout=120) as r, open(f, "wb") as o:
             while (b := r.read(1 << 20)): o.write(b)
-    segs, _ = _model.transcribe(f, language="he", vad_filter=True, beam_size=1, condition_on_previous_text=False)  # ~0.6x real time on 4 CPU cores
-    return group([(s.start, s.text) for s in segs])
+    # resumable: raw segments are checkpointed, so a restart continues where it stopped instead of starting a 1-hour episode over
+    part = os.path.join(EP, key + ".part.json"); raw = json.load(open(part, encoding="utf-8")) if os.path.exists(part) else []
+    start = raw[-1][2] if raw else 0.0
+    segs, _ = _model.transcribe(f, language="he", vad_filter=True, beam_size=1, condition_on_previous_text=False, clip_timestamps=[start] if start else "0")  # ~0.6x real time on 4 CPU cores
+    for k, sg in enumerate(segs):
+        raw.append([sg.start, sg.text, sg.end])
+        if k % 15 == 14: json.dump(raw, open(part, "w", encoding="utf-8"), ensure_ascii=False)
+    if os.path.exists(part): os.remove(part)
+    return group([(r[0], r[1]) for r in raw])
 
 def process(e, args):
     out = os.path.join(EP, e["id"] + ".json")
@@ -68,7 +75,7 @@ def process(e, args):
         chapters, lines = [], None
         yt = e.get("yt") or YT.get(e.get("guid"))            # matching YouTube video (its captions are free)
         if yt and not args.no_captions: lines, chapters = yt_captions(yt, tmp)
-        if not lines and not args.no_whisper: lines = whisper(e["audio"], args, tmp, False)   # the publisher's mp3
+        if not lines and not args.no_whisper: lines = whisper(e["audio"], args, tmp, False, e["id"])   # the publisher's mp3
         if not lines: print("  no transcript:", e["title"]); return False
     json.dump({"id": e["id"], "segs": lines, "chapters": chapters}, open(out, "w", encoding="utf-8"), ensure_ascii=False); return True
 
@@ -105,14 +112,13 @@ if __name__ == "__main__":
     ap.add_argument("--device", default="auto"); ap.add_argument("--compute", default="default"); args = ap.parse_args()
     os.makedirs(EP, exist_ok=True); cat = catalog()
     for show in (args.show or list(cat)):
-        eps = cat[show]; attempted = 0
+        eps = cat[show]; done = 0
         if not args.merge_only:
             for k, e in enumerate(eps):
-                if os.path.isfile(os.path.join(EP, e["id"] + ".json")): continue
-                if args.limit and attempted >= args.limit: break
-                attempted += 1
+                if args.limit and done >= args.limit: break
                 print(f"[{show} {k+1}/{len(eps)}] {e['title']}", flush=True)
-                try: process(e, args)
+                try: done += process(e, args)
                 except KeyboardInterrupt: break
                 except Exception as ex: print("  failed:", ex)
+                if done: merge(show, eps)   # keep the published index fresh after every episode
         merge(show, eps)
