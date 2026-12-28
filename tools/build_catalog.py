@@ -98,21 +98,38 @@ def dalyot_clips(xml, full_audio):
     return sorted(clips.values(), key=lambda c: c["date"], reverse=True)
 
 def build_dalyot():
-    xml = urllib.request.urlopen(urllib.request.Request(DALYOT_RSS + "&fullMedia=1", headers={"User-Agent": "Mozilla/5.0"}), timeout=60).read().decode("utf-8-sig")
-    eps = []
-    for it in re.findall(r"<item>.*?</item>", xml, re.S):
-        g = lambda t: (re.search(r"<%s[^>]*>(.*?)</%s>" % (t, t), it, re.S) or [None, ""])[1]
-        m = re.search(r'<enclosure url="([^"]+)"', it)
-        if not m: continue
-        dt = email.utils.parsedate_to_datetime(g("pubDate"))
-        title = html.unescape(g("title")).strip()
-        eps.append({"id": "103_" + re.sub(r"\W", "", m.group(1).split("/")[-1].rsplit(".", 1)[0]), "title": title,
-                    "date": dt.strftime("%Y-%m-%d"), "audio": m.group(1), "duration": None})
-    eps.sort(key=lambda e: e["date"], reverse=True)
+    """Merge the publisher's full-show feed with explicitly titled full shows in its regular feed."""
+    eps = {}
+    for url, full_only in ((DALYOT_RSS + "&fullMedia=1", True), (DALYOT_RSS, False)):
+        try:
+            xml = urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=60).read()
+            items = ET.fromstring(xml).findall("./channel/item")
+        except Exception as ex:
+            if full_only:
+                raise
+            print("103FM regular feed unavailable, keeping full-show feed:", ex, file=sys.stderr)
+            continue
+        for item in items:
+            title = (item.findtext("title") or "").strip()
+            if not full_only and not title.startswith("התוכנית המלאה"):
+                continue
+            enclosure = item.find("enclosure")
+            audio = enclosure.get("url", "") if enclosure is not None else ""
+            media = urlsplit(audio)
+            if not title or media.scheme != "https" or media.hostname != "103files.streamgates.net":
+                continue
+            dt = email.utils.parsedate_to_datetime(item.findtext("pubDate"))
+            e = {"id": "103_" + re.sub(r"\W", "", media.path.split("/")[-1].rsplit(".", 1)[0]), "title": title,
+                 "date": dt.strftime("%Y-%m-%d"), "audio": audio, "duration": None}
+            if not full_only and any(x["date"] == e["date"] for x in eps.values()):
+                continue
+            eps.setdefault(e["id"], e)
+    eps = sorted(eps.values(), key=lambda e: e["date"], reverse=True)
     for e in eps:
         if not re.search(r"\d{4}", e["title"]): e["title"] = "%s – %s" % (e["title"], e["date"])
     return {"id": "dalyot", "title": "מיכל דליות", "subtitle": "103FM · התוכנית המלאה", "kind": "flat",
             "cover": "https://103fm.maariv.co.il/download/programs/imgNew_59.jpg", "source": "103fm", "episodes": eps}
+
 
 if __name__ == "__main__":
     try:
